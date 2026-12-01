@@ -85,6 +85,8 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
         this.chat = chat;
         this.log = log;
         config = pi.GetPluginConfig() as Configuration ?? new Configuration();
+        if (config.Migrate())
+            pi.SavePluginConfig(config);
 
         commands.AddHandler(Command, new CommandInfo(OnCommand)
         {
