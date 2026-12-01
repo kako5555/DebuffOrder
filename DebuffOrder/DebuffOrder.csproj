@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project Sdk="Dalamud.NET.Sdk/15.0.0">
+  <PropertyGroup>
+    <Authors>Kako5555</Authors>
+    <AssemblyName>DebuffOrder</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Version>1.1.0.0</Version>
+    <Description>Sorts the game's enfeeblement bar by time remaining.</Description>
+  </PropertyGroup>
+</Project>

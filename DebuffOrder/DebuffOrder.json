@@ -1,0 +1,9 @@
+{
+  "Author": "Kako5555",
+  "Name": "Debuff Order",
+  "Punchline": "Sorts your enfeeblement bar by time remaining.",
+  "Description": "Reorders the game's own Status Info (Enfeeblements) bar so the debuff closest to expiring is first (leftmost).\n/debufforder opens settings.",
+  "InternalName": "DebuffOrder",
+  "ApplicableVersion": "any",
+  "Tags": ["status", "debuff", "ui"]
+}
