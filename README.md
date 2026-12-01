@@ -4,6 +4,7 @@ A Dalamud plugin for FFXIV that reorders the game's own **Status Info (Enfeeblem
 
 - Shortest timer on the left (or right — your choice).
 - No-timer debuffs that land together with a timed one (e.g. Beyond Death + Allagan Field) stay directly to its left.
+- The most recently applied debuff is drawn slightly bigger so you can spot it (size adjustable).
 - Only moves the existing icons; tooltips stay correct, and everything goes back to normal when disabled.
 
 ## Install

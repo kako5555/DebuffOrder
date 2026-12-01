@@ -13,4 +13,10 @@ public sealed class Configuration : IPluginConfiguration
     /// <summary>Shortest timer on the left (true) or on the right (false).</summary>
     public bool ShortestOnLeft { get; set; } = true;
 
+    /// <summary>Make the most recently applied debuff stand out.</summary>
+    public bool HighlightNewest { get; set; } = true;
+
+    /// <summary>How much bigger the newest debuff's icon is drawn.</summary>
+    public float HighlightScale { get; set; } = 1.1f;
+
 }

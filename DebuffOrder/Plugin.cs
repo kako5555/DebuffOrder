@@ -47,13 +47,18 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private struct Slot
     {
         public AtkResNode* Node;
+        public AtkImageNode* Image;
         public uint IconId;
         public float OrigX, OrigY;
         public float Remaining;
         public int GroupIndex;
         public int Sub;
         public int OrigIndex;
+        public long Arrived;
     }
+
+    // Last seen remaining time per status, to spot re-applications (timer jumps back up).
+    private readonly Dictionary<(int, uint), float> lastRemaining = new();
 
     // When each status (keyed by status-list index + status id) first appeared, in ms.
     private readonly Dictionary<(int, uint), long> arrivals = new();
@@ -172,6 +177,28 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
             ImGui.Spacing();
             ImGui.Separator();
+            ImGui.Spacing();
+
+            var hl = config.HighlightNewest;
+            if (ImGui.Checkbox("Enlarge the newest debuff", ref hl))
+            {
+                config.HighlightNewest = hl;
+                pi.SavePluginConfig(config);
+            }
+
+            if (config.HighlightNewest)
+            {
+                var hs = config.HighlightScale;
+                ImGui.SetNextItemWidth(160);
+                if (ImGui.SliderFloat("Size", ref hs, 1.05f, 1.4f, "%.2fx"))
+                {
+                    config.HighlightScale = hs;
+                    pi.SavePluginConfig(config);
+                }
+            }
+
+            ImGui.Spacing();
+            ImGui.Separator();
             if (ImGui.Button("Dump debug info to log"))
                 dumpNextFrame = true;
         }
@@ -181,6 +208,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private void OnFinalize(AddonEvent type, AddonArgs args)
     {
+        enlarged.Clear();
         original.Clear();
         lastSet.Clear();
     }
@@ -199,8 +227,18 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 Dump(addon);
             }
 
-            if (config.Enabled)
-                Sort(addon);
+            if (config.Enabled || config.HighlightNewest)
+            {
+                var slots = CollectSlots(addon, visibleOnly: true);
+                MatchTimers(slots);
+                if (config.Enabled)
+                    Sort(slots);
+                Highlight(addon, config.HighlightNewest ? slots : null);
+            }
+            else
+            {
+                Highlight(addon, null);
+            }
         }
         catch (Exception ex)
         {
@@ -210,24 +248,79 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
     }
 
-    private void Sort(AtkUnitBase* addon)
+    // Icon image nodes we've enlarged, with their original scale/origin so we can put it back.
+    private readonly Dictionary<nint, (float Sx, float Sy, float Ox, float Oy)> enlarged = new();
+
+    /// <summary>
+    /// Make the most recently applied debuff(s) slightly bigger. Only the icon image grows
+    /// (from its centre), so the timer and neighbouring slots stay put. Debuffs that landed
+    /// together (within PairWindowMs) all grow. Pass null to put everything back.
+    /// </summary>
+    private void Highlight(AtkUnitBase* addon, List<Slot>? slots)
     {
-        var slots = CollectSlots(addon, visibleOnly: true);
+        var want = new HashSet<nint>();
+        if (slots != null && slots.Count > 0)
+        {
+            var newest = slots.Max(s => s.Arrived);
+            if (newest != long.MinValue)
+                foreach (var s in slots)
+                    if (s.Arrived != long.MinValue && newest - s.Arrived <= PairWindowMs && s.Image != null)
+                        want.Add((nint)s.Image);
+        }
+
+        foreach (var key in enlarged.Keys.Where(k => !want.Contains(k)).ToList())
+        {
+            if (addon != null && ImageStillInAddon(addon, key))
+            {
+                var n = (AtkResNode*)key;
+                var o = enlarged[key];
+                n->OriginX = o.Ox;
+                n->OriginY = o.Oy;
+                n->SetScale(o.Sx, o.Sy);
+            }
+            enlarged.Remove(key);
+        }
+
+        foreach (var key in want)
+        {
+            var n = (AtkResNode*)key;
+            if (!enlarged.ContainsKey(key))
+                enlarged[key] = (n->ScaleX, n->ScaleY, n->OriginX, n->OriginY);
+            n->OriginX = n->Width / 2f;
+            n->OriginY = n->Height / 2f;
+            n->SetScale(config.HighlightScale, config.HighlightScale);
+        }
+    }
+
+    private static bool ImageStillInAddon(AtkUnitBase* addon, nint image)
+    {
+        var uld = &addon->UldManager;
+        for (var i = 0; i < uld->NodeListCount; i++)
+        {
+            var node = uld->NodeList[i];
+            if (node == null || node->Type < (NodeType)1000)
+                continue;
+            var comp = ((AtkComponentNode*)node)->Component;
+            if (comp == null)
+                continue;
+            for (var j = 0; j < comp->UldManager.NodeListCount; j++)
+                if ((nint)comp->UldManager.NodeList[j] == image)
+                    return true;
+        }
+        return false;
+    }
+
+    private void Sort(List<Slot> slots)
+    {
         if (slots.Count < 2)
             return;
 
-        MatchTimers(slots);
-
         // The positions on offer: the visible slots' native positions, first slot first
         // (top row before bottom row, left before right).
-        // Node X doesn't always grow to the right on screen (depends on the HUD layout), so
-        // work out the real direction from where the game last drew the slots.
-        DetectMirroring(slots);
-        var dir = mirrored ? -1f : 1f;
         var positions = slots
             .Select(s => (s.OrigX, s.OrigY))
             .OrderBy(p => MathF.Round(p.OrigY))
-            .ThenBy(p => p.OrigX * dir)
+            .ThenBy(p => p.OrigX)
             .ToList();
         if (!config.ShortestOnLeft)
             positions.Reverse();
@@ -251,26 +344,6 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
     }
 
-    // True when a bigger node X means further LEFT on screen.
-    private bool mirrored;
-
-    private void DetectMirroring(List<Slot> slots)
-    {
-        for (var a = 0; a < slots.Count; a++)
-        for (var b = a + 1; b < slots.Count; b++)
-        {
-            var na = slots[a].Node;
-            var nb = slots[b].Node;
-            var dx = na->X - nb->X;
-            var dsx = na->ScreenX - nb->ScreenX;
-            if (MathF.Abs(dx) < 1 || MathF.Abs(dsx) < 1 || MathF.Abs(na->Y - nb->Y) >= 1)
-                continue;
-            mirrored = MathF.Sign(dx) != MathF.Sign(dsx);
-            return;
-        }
-        // Couldn't tell this frame (e.g. only one row-mate visible): keep the last answer.
-    }
-
     /// <summary>
     /// Every component node in the addon that holds a status icon. Also keeps the record of
     /// each node's native position up to date: if a node isn't where we last put it, the game
@@ -287,7 +360,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (node == null || node->Type < (NodeType)1000)
                 continue;
 
-            var icon = GetSlotIcon((AtkComponentNode*)node);
+            var icon = GetSlotIcon((AtkComponentNode*)node, out var image);
             if (icon == 0)
                 continue;
 
@@ -306,6 +379,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             result.Add(new Slot
             {
                 Node = node,
+                Image = image,
                 IconId = icon,
                 OrigX = orig.X,
                 OrigY = orig.Y,
@@ -319,8 +393,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
     }
 
     /// <summary>Icon id shown in a status slot, or 0 if this component isn't a status slot.</summary>
-    private static uint GetSlotIcon(AtkComponentNode* compNode)
+    private static uint GetSlotIcon(AtkComponentNode* compNode, out AtkImageNode* image)
     {
+        image = null;
         var comp = compNode->Component;
         if (comp == null)
             return 0;
@@ -343,7 +418,10 @@ public sealed unsafe class Plugin : IDalamudPlugin
             var res = asset->AtkTexture.Resource;
             var id = res->IconId;
             if (id != 0 && id != uint.MaxValue)
-                return id % 1_000_000; // strip the HQ/hi-res offset if present
+            {
+                image = img;
+                return id % 1_000_000;
+            } // strip the HQ/hi-res offset if present
 
             // IconId isn't filled in for these slots, so read it from the texture path,
             // e.g. "ui/icon/215000/215727_hr1.tex" -> 215727.
@@ -352,7 +430,10 @@ public sealed unsafe class Plugin : IDalamudPlugin
             var path = res->TexFileResourceHandle->ResourceHandle.FileName.ToString();
             var fromPath = IconFromPath(path);
             if (fromPath != 0)
+            {
+                image = img;
                 return fromPath;
+            }
         }
 
         return 0;
@@ -396,11 +477,17 @@ public sealed unsafe class Plugin : IDalamudPlugin
             // Statuses already on you when the plugin starts have an unknown arrival time.
             if (!arrivals.ContainsKey(key))
                 arrivals[key] = seededArrivals ? now : long.MinValue;
+            // Same debuff applied again (timer refreshed upward) counts as newly applied.
+            else if (lastRemaining.TryGetValue(key, out var prev) && st.RemainingTime > prev + 1f)
+                arrivals[key] = now;
+            lastRemaining[key] = st.RemainingTime;
         }
 
         seededArrivals = true;
         foreach (var key in arrivals.Keys.Where(k => !present.Contains(k)).ToList())
             arrivals.Remove(key);
+        foreach (var key in lastRemaining.Keys.Where(k => !present.Contains(k)).ToList())
+            lastRemaining.Remove(key);
     }
 
     private sealed class StatusInfo
@@ -498,6 +585,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 s.Remaining = info.GroupTime;
                 s.GroupIndex = info.GroupIndex;
                 s.Sub = info.Sub;
+                s.Arrived = info.Arrived;
                 slots[i] = s;
             }
         }
@@ -506,6 +594,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private void RestoreAll()
     {
         var addon = (AtkUnitBase*)gameGui.GetAddonByName(AddonName).Address;
+        Highlight(addon, null);
         if (addon != null)
         {
             var uld = &addon->UldManager;
@@ -524,20 +613,53 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private void Dump(AtkUnitBase* addon)
     {
         var uld = &addon->UldManager;
-        log.Info($"DebuffOrder dump: {AddonName} has {uld->NodeListCount} nodes, sorting {(config.Enabled ? "on" : "off")}, shortestOnLeft={config.ShortestOnLeft}, mirrored={mirrored}");
+        log.Info($"DebuffOrder dump: {AddonName} has {uld->NodeListCount} nodes, sorting {(config.Enabled ? "on" : "off")}, shortestOnLeft={config.ShortestOnLeft}");
         for (var i = 0; i < uld->NodeListCount; i++)
         {
             var node = uld->NodeList[i];
             if (node == null)
                 continue;
-            var icon = node->Type >= (NodeType)1000 ? GetSlotIcon((AtkComponentNode*)node) : 0;
+            var icon = node->Type >= (NodeType)1000 ? GetSlotIcon((AtkComponentNode*)node, out _) : 0;
             log.Info($"  [{i}] id={node->NodeId} type={(int)node->Type} vis={node->IsVisible()} pos=({node->X},{node->Y}) icon={icon} screen=({node->ScreenX},{node->ScreenY}) scale=({node->ScaleX},{node->ScaleY}) parent={(node->ParentNode == null ? "none" : $"{node->ParentNode->NodeId} pos=({node->ParentNode->X},{node->ParentNode->Y}) scale=({node->ParentNode->ScaleX},{node->ParentNode->ScaleY})")}");
         }
 
         var slots = CollectSlots(addon, visibleOnly: true);
         MatchTimers(slots);
         foreach (var s in slots)
-            log.Info($"  slot icon={s.IconId} orig=({s.OrigX},{s.OrigY}) sortTime={(s.Remaining == float.MaxValue ? "none/unmatched" : s.Remaining.ToString("0.0"))} group={s.GroupIndex} sub={s.Sub}");
+        {
+            log.Info($"  slot icon={s.IconId} orig=({s.OrigX},{s.OrigY}) size={s.Node->Width}x{s.Node->Height} sortTime={(s.Remaining == float.MaxValue ? "none/unmatched" : s.Remaining.ToString("0.0"))} group={s.GroupIndex} sub={s.Sub} arrived={(s.Arrived == long.MinValue ? "unknown" : (Environment.TickCount64 - s.Arrived) + "ms ago")}");
+
+            // Everything inside the slot, to find a frame piece we can colour as a border.
+            var comp = ((AtkComponentNode*)s.Node)->Component;
+            if (comp == null)
+                continue;
+            var cu = &comp->UldManager;
+            for (var j = 0; j < cu->NodeListCount; j++)
+            {
+                var c = cu->NodeList[j];
+                if (c == null)
+                    continue;
+                var extra = "";
+                if (c->Type == NodeType.Image)
+                {
+                    var img = (AtkImageNode*)c;
+                    var tex = "";
+                    if (img->PartsList != null && img->PartId < img->PartsList->PartCount)
+                    {
+                        var part = img->PartsList->Parts[img->PartId];
+                        var asset = part.UldAsset;
+                        if (asset != null && asset->AtkTexture.Resource != null && asset->AtkTexture.Resource->TexFileResourceHandle != null)
+                            tex = asset->AtkTexture.Resource->TexFileResourceHandle->ResourceHandle.FileName.ToString();
+                        extra = $" part={img->PartId}/{img->PartsList->PartCount} uv=({part.U},{part.V} {part.Width}x{part.Height}) tex={tex}";
+                    }
+                }
+                else if (c->Type == NodeType.Text)
+                {
+                    extra = $" text='{((AtkTextNode*)c)->NodeText}'";
+                }
+                log.Info($"      child id={c->NodeId} type={c->Type} vis={c->IsVisible()} pos=({c->X},{c->Y}) size={c->Width}x{c->Height} add=({c->AddRed},{c->AddGreen},{c->AddBlue}) mul=({c->MultiplyRed},{c->MultiplyGreen},{c->MultiplyBlue}) alpha={c->Color.A}{extra}");
+            }
+        }
 
         var player = objects.LocalPlayer;
         if (player != null)
