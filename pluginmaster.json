@@ -20,8 +20,8 @@
     "LoadPriority": 0,
     "AcceptsFeedback": true,
     "DownloadCount": 0,
-    "DownloadLinkInstall": "https://github.com/kako5555/DebuffOrder/releases/latest/download/latest.zip",
-    "DownloadLinkUpdate": "https://github.com/kako5555/DebuffOrder/releases/latest/download/latest.zip",
-    "DownloadLinkTesting": "https://github.com/kako5555/DebuffOrder/releases/latest/download/latest.zip"
+    "DownloadLinkInstall": "https://github.com/kako5555/DebuffOrder/releases/download/v1.3.1.0/latest.zip",
+    "DownloadLinkUpdate": "https://github.com/kako5555/DebuffOrder/releases/download/v1.3.1.0/latest.zip",
+    "DownloadLinkTesting": "https://github.com/kako5555/DebuffOrder/releases/download/v1.3.1.0/latest.zip"
   }
 ]
