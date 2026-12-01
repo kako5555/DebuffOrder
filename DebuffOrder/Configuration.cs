@@ -19,4 +19,10 @@ public sealed class Configuration : IPluginConfiguration
     /// <summary>How much bigger the newest debuff's icon is drawn.</summary>
     public float HighlightScale { get; set; } = 1.1f;
 
+    /// <summary>DMU P4 Kefka Says: swap fake Water/Lightning and Inferno/Tsunami icons.</summary>
+    public bool KefkaSwapFakes { get; set; } = true;
+
+    /// <summary>DMU P4 Kefka Says: red bar above fake debuffs that aren't swapped.</summary>
+    public bool KefkaRedBarFakes { get; set; } = true;
+
 }

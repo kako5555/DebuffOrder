@@ -20,7 +20,7 @@ namespace DebuffOrder;
 /// move the slot nodes around right before every draw. Tooltips live on the slot nodes, so they
 /// move with them.
 /// </summary>
-public sealed unsafe class Plugin : IDalamudPlugin
+public sealed unsafe partial class Plugin : IDalamudPlugin
 {
     private const string Command = "/debufforder";
     private const string AddonName = "_StatusCustom1";
@@ -55,6 +55,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
         public int Sub;
         public int OrigIndex;
         public long Arrived;
+        public uint StatusId;
+        public bool Fake;
     }
 
     // Last seen remaining time per status, to spot re-applications (timer jumps back up).
@@ -199,6 +201,30 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
             ImGui.Spacing();
             ImGui.Separator();
+            ImGui.Spacing();
+
+            ImGui.Text("DMU P4 Kefka Says (fake debuffs):");
+
+            var ks = config.KefkaSwapFakes;
+            if (ImGui.Checkbox("Swap fake debuffs for the real ones", ref ks))
+            {
+                config.KefkaSwapFakes = ks;
+                pi.SavePluginConfig(config);
+            }
+            ImGui.TextDisabled("Fake Water <-> Lightning, fake Inferno <-> Tsunami.");
+
+            var kb = config.KefkaRedBarFakes;
+            if (ImGui.Checkbox("Red bar on fake debuffs", ref kb))
+            {
+                config.KefkaRedBarFakes = kb;
+                pi.SavePluginConfig(config);
+            }
+            ImGui.TextDisabled(config.KefkaSwapFakes
+                ? "Swapping is on, so only fake Accel Bomb / Shriek get the bar."
+                : "Every fake debuff gets the bar.");
+
+            ImGui.Spacing();
+            ImGui.Separator();
             if (ImGui.Button("Dump debug info to log"))
                 dumpNextFrame = true;
         }
@@ -209,6 +235,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private void OnFinalize(AddonEvent type, AddonArgs args)
     {
         enlarged.Clear();
+        swapped.Clear();
+        greyed.Clear();
         original.Clear();
         lastSet.Clear();
     }
@@ -227,17 +255,19 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 Dump(addon);
             }
 
-            if (config.Enabled || config.HighlightNewest)
+            if (config.Enabled || config.HighlightNewest || config.KefkaSwapFakes || config.KefkaRedBarFakes)
             {
                 var slots = CollectSlots(addon, visibleOnly: true);
                 MatchTimers(slots);
                 if (config.Enabled)
                     Sort(slots);
                 Highlight(addon, config.HighlightNewest ? slots : null);
+                ApplyKefkaSays(addon, config.KefkaSwapFakes || config.KefkaRedBarFakes ? slots : null);
             }
             else
             {
                 Highlight(addon, null);
+                ApplyKefkaSays(addon, null);
             }
         }
         catch (Exception ex)
@@ -363,6 +393,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             var icon = GetSlotIcon((AtkComponentNode*)node, out var image);
             if (icon == 0)
                 continue;
+            icon = ResolveSwappedIcon(image, icon);
 
             var key = (nint)node;
             var cur = (node->X, node->Y);
@@ -476,10 +507,16 @@ public sealed unsafe class Plugin : IDalamudPlugin
             present.Add(key);
             // Statuses already on you when the plugin starts have an unknown arrival time.
             if (!arrivals.ContainsKey(key))
+            {
                 arrivals[key] = seededArrivals ? now : long.MinValue;
+                NoteKefkaSaysArrival(key);
+            }
             // Same debuff applied again (timer refreshed upward) counts as newly applied.
             else if (lastRemaining.TryGetValue(key, out var prev) && st.RemainingTime > prev + 1f)
+            {
                 arrivals[key] = now;
+                NoteKefkaSaysArrival(key);
+            }
             lastRemaining[key] = st.RemainingTime;
         }
 
@@ -488,6 +525,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             arrivals.Remove(key);
         foreach (var key in lastRemaining.Keys.Where(k => !present.Contains(k)).ToList())
             lastRemaining.Remove(key);
+        ForgetFakes(present);
     }
 
     private sealed class StatusInfo
@@ -496,6 +534,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
         public float Remaining;   // float.MaxValue = no timer
         public long Arrived;      // long.MinValue = unknown
         public int Index;
+        public uint StatusId;
+        public bool Fake;
         // Sort key: the group's time, the group leader's index, then 0 = leader / 1 = follower.
         public float GroupTime;
         public int GroupIndex;
@@ -535,6 +575,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 Remaining = status.RemainingTime > 0 ? status.RemainingTime : float.MaxValue,
                 Arrived = arrivals.TryGetValue((i, status.StatusId), out var t) ? t : long.MinValue,
                 Index = i,
+                StatusId = status.StatusId,
+                Fake = IsFake(i, status.StatusId),
             });
         }
 
@@ -586,6 +628,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 s.GroupIndex = info.GroupIndex;
                 s.Sub = info.Sub;
                 s.Arrived = info.Arrived;
+                s.StatusId = info.StatusId;
+                s.Fake = info.Fake;
                 slots[i] = s;
             }
         }
@@ -595,6 +639,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     {
         var addon = (AtkUnitBase*)gameGui.GetAddonByName(AddonName).Address;
         Highlight(addon, null);
+        ApplyKefkaSays(addon, null);
         if (addon != null)
         {
             var uld = &addon->UldManager;
@@ -660,6 +705,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 log.Info($"      child id={c->NodeId} type={c->Type} vis={c->IsVisible()} pos=({c->X},{c->Y}) size={c->Width}x{c->Height} add=({c->AddRed},{c->AddGreen},{c->AddBlue}) mul=({c->MultiplyRed},{c->MultiplyGreen},{c->MultiplyBlue}) alpha={c->Color.A}{extra}");
             }
         }
+
+        DumpKefkaSays();
 
         var player = objects.LocalPlayer;
         if (player != null)
