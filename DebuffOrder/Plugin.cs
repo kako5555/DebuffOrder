@@ -57,6 +57,8 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
         public long Arrived;
         public uint StatusId;
         public bool Fake;
+        public float Shown;   // seconds on the slot's own timer text; NaN = no timer shown
+        public bool Matched;
     }
 
     // Last seen remaining time per status, to spot re-applications (timer jumps back up).
@@ -416,6 +418,7 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
                 IconId = icon,
                 OrigX = orig.X,
                 OrigY = orig.Y,
+                Shown = GetSlotTimer((AtkComponentNode*)node),
                 Remaining = float.MaxValue,
                 GroupIndex = int.MaxValue,
                 OrigIndex = result.Count,
@@ -472,6 +475,49 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
         return 0;
     }
 
+    /// <summary>
+    /// Seconds shown on the slot's own countdown text ("7", "13", "2m", "1h"), or NaN if the
+    /// slot shows no timer. The game rounds this, so it's only good to about a second.
+    /// </summary>
+    private static float GetSlotTimer(AtkComponentNode* compNode)
+    {
+        var comp = compNode->Component;
+        if (comp == null)
+            return float.NaN;
+
+        var uld = &comp->UldManager;
+        for (var i = 0; i < uld->NodeListCount; i++)
+        {
+            var n = uld->NodeList[i];
+            if (n == null || n->Type != NodeType.Text || !n->IsVisible())
+                continue;
+            var t = ParseTimer(((AtkTextNode*)n)->NodeText.ToString());
+            if (!float.IsNaN(t))
+                return t;
+        }
+
+        return float.NaN;
+    }
+
+    internal static float ParseTimer(string text)
+    {
+        // Strip SeString payload junk: keep digits, '.', and unit letters.
+        var s = new string(text.Where(c => char.IsAsciiDigit(c) || c == '.' || char.IsAsciiLetter(c)).ToArray()).ToLowerInvariant();
+        var end = 0;
+        while (end < s.Length && (char.IsAsciiDigit(s[end]) || s[end] == '.'))
+            end++;
+        if (end == 0 || !float.TryParse(s[..end], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var v))
+            return float.NaN;
+        var unit = end < s.Length ? s[end] : 's';
+        return unit switch
+        {
+            'm' => v * 60f,
+            'h' => v * 3600f,
+            'd' => v * 86400f,
+            _ => v,
+        };
+    }
+
     private static uint IconFromPath(string path)
     {
         // Last path segment, digits up to the first non-digit: "215727_hr1.tex" -> 215727.
@@ -494,11 +540,14 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
         {
             arrivals.Clear();
             seededArrivals = false;
+            ResetKefkaSays();
             return;
         }
 
         var now = Environment.TickCount64;
+        UpdateKefkaLatch();
         var list = player.StatusList;
+        TrackKefkaSays(list, now);
         var present = new HashSet<(int, uint)>();
         for (var i = 0; i < list.Length; i++)
         {
@@ -511,13 +560,12 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
             if (!arrivals.ContainsKey(key))
             {
                 arrivals[key] = seededArrivals ? now : long.MinValue;
-                NoteKefkaSaysArrival(key);
             }
             // Same debuff applied again (timer refreshed upward) counts as newly applied.
+            // (Only for sorting/highlight; Kefka Says fake marks are decided in TrackKefkaSays.)
             else if (lastRemaining.TryGetValue(key, out var prev) && st.RemainingTime > prev + 1f)
             {
                 arrivals[key] = now;
-                NoteKefkaSaysArrival(key);
             }
             lastRemaining[key] = st.RemainingTime;
         }
@@ -527,12 +575,15 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
             arrivals.Remove(key);
         foreach (var key in lastRemaining.Keys.Where(k => !present.Contains(k)).ToList())
             lastRemaining.Remove(key);
-        ForgetFakes(present);
+
     }
 
     private sealed class StatusInfo
     {
         public uint Icon;
+        public uint BaseIcon;     // the status's own icon; stacked statuses use BaseIcon..BaseIcon+IconSpan-1
+        public uint IconSpan;
+        public bool Buff;
         public float Remaining;   // float.MaxValue = no timer
         public long Arrived;      // long.MinValue = unknown
         public int Index;
@@ -574,11 +625,14 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
             infos.Add(new StatusInfo
             {
                 Icon = icon,
+                BaseIcon = row.Icon,
+                IconSpan = Math.Max(1u, (uint)row.MaxStacks),
+                Buff = row.StatusCategory == 1,
                 Remaining = status.RemainingTime > 0 ? status.RemainingTime : float.MaxValue,
                 Arrived = arrivals.TryGetValue((i, status.StatusId), out var t) ? t : long.MinValue,
                 Index = i,
                 StatusId = status.StatusId,
-                Fake = IsFake(i, status.StatusId),
+                Fake = IsFake(i),
             });
         }
 
@@ -615,25 +669,68 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
             }
         }
 
-        // Hand statuses out to slots with the same icon (soonest first if an icon repeats).
-        var byIcon = infos
-            .GroupBy(s => s.Icon)
-            .ToDictionary(g => g.Key, g => new Queue<StatusInfo>(g.OrderBy(s => s.GroupTime).ThenBy(s => s.GroupIndex).ThenBy(s => s.Sub)));
-
+        // Pair slots with statuses. Works for any debuff, no per-fight data:
+        //  - the icon must belong to the status (exact, or anywhere in its stack-icon range);
+        //  - among those, the status whose timer is closest to the number the slot itself shows
+        //    wins, so repeated icons (two Tele-portents, several arrows) get the right timers;
+        //  - cheapest pairs are taken first, one status per slot.
+        var pairs = new List<(float Cost, int Slot, StatusInfo Info)>();
         for (var i = 0; i < slots.Count; i++)
         {
-            if (byIcon.TryGetValue(slots[i].IconId, out var q) && q.Count > 0)
+            var slot = slots[i];
+            foreach (var info in infos)
             {
-                var info = q.Dequeue();
-                var s = slots[i];
-                s.Remaining = info.GroupTime;
-                s.GroupIndex = info.GroupIndex;
-                s.Sub = info.Sub;
-                s.Arrived = info.Arrived;
-                s.StatusId = info.StatusId;
-                s.Fake = info.Fake;
-                slots[i] = s;
+                float cost;
+                if (info.Icon == slot.IconId)
+                    cost = 0;
+                else if (slot.IconId >= info.BaseIcon && slot.IconId < info.BaseIcon + info.IconSpan)
+                    cost = 100;
+                else
+                    continue;
+
+                if (info.Buff)
+                    cost += 1000; // enfeeblement bar: prefer debuffs if a buff shares the icon
+
+                var hasTimer = info.Remaining != float.MaxValue;
+                var shown = !float.IsNaN(slot.Shown);
+                if (hasTimer && shown)
+                    cost += Math.Abs(info.Remaining - slot.Shown);
+                else if (hasTimer != shown)
+                    cost += 50; // one shows a timer, the other has none
+
+                pairs.Add((cost, i, info));
             }
+        }
+
+        var usedSlots = new HashSet<int>();
+        var usedInfos = new HashSet<StatusInfo>();
+        foreach (var (_, i, info) in pairs.OrderBy(p => p.Cost).ThenBy(p => p.Info.Index))
+        {
+            if (usedSlots.Contains(i) || usedInfos.Contains(info))
+                continue;
+            usedSlots.Add(i);
+            usedInfos.Add(info);
+
+            var s = slots[i];
+            s.Remaining = info.GroupTime;
+            s.GroupIndex = info.GroupIndex;
+            s.Sub = info.Sub;
+            s.Arrived = info.Arrived;
+            s.StatusId = info.StatusId;
+            s.Fake = info.Fake;
+            s.Matched = true;
+            slots[i] = s;
+        }
+
+        // Anything we still couldn't identify sorts by the timer it shows on screen,
+        // so an unknown debuff never ends up stuck at the far end.
+        for (var i = 0; i < slots.Count; i++)
+        {
+            if (usedSlots.Contains(i) || float.IsNaN(slots[i].Shown))
+                continue;
+            var s = slots[i];
+            s.Remaining = s.Shown;
+            slots[i] = s;
         }
     }
 
@@ -674,7 +771,7 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
         MatchTimers(slots);
         foreach (var s in slots)
         {
-            log.Info($"  slot icon={s.IconId} orig=({s.OrigX},{s.OrigY}) size={s.Node->Width}x{s.Node->Height} sortTime={(s.Remaining == float.MaxValue ? "none/unmatched" : s.Remaining.ToString("0.0"))} group={s.GroupIndex} sub={s.Sub} arrived={(s.Arrived == long.MinValue ? "unknown" : (Environment.TickCount64 - s.Arrived) + "ms ago")}");
+            log.Info($"  slot icon={s.IconId} shown={(float.IsNaN(s.Shown) ? "-" : s.Shown.ToString("0"))} matched={(s.Matched ? s.StatusId.ToString() : "NO")} orig=({s.OrigX},{s.OrigY}) size={s.Node->Width}x{s.Node->Height} sortTime={(s.Remaining == float.MaxValue ? "none/unmatched" : s.Remaining.ToString("0.0"))} group={s.GroupIndex} sub={s.Sub} arrived={(s.Arrived == long.MinValue ? "unknown" : (Environment.TickCount64 - s.Arrived) + "ms ago")}");
 
             // Everything inside the slot, to find a frame piece we can colour as a border.
             var comp = ((AtkComponentNode*)s.Node)->Component;
@@ -714,6 +811,6 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
         if (player != null)
             foreach (var st in player.StatusList)
                 if (st.StatusId != 0 && st.GameData.IsValid)
-                    log.Info($"  status {st.StatusId} '{st.GameData.Value.Name.ExtractText()}' icon={st.GameData.Value.Icon} cat={st.GameData.Value.StatusCategory} param={st.Param} t={st.RemainingTime:0.0}");
+                    log.Info($"  status {st.StatusId} '{st.GameData.Value.Name.ExtractText()}' icon={st.GameData.Value.Icon} cat={st.GameData.Value.StatusCategory} maxStacks={st.GameData.Value.MaxStacks} param={st.Param} t={st.RemainingTime:0.0}");
     }
 }

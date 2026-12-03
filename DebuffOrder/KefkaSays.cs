@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Dalamud.Game.ClientState.Objects.Types;
@@ -48,8 +49,80 @@ public sealed unsafe partial class Plugin
     private static readonly HashSet<uint> NeoExdeathDebuffs = [CursedShriek, ForkedLightning, CompressedWater, AccelerationBomb];
     private static readonly HashSet<uint> ChaosDebuffs = [Entropy, DynamicFluid];
 
-    // Per status (status-list index + id): true = it was handed out as a lie.
-    private readonly Dictionary<(int, uint), bool> fakes = new();
+    // One record per Kefka Says debuff application. Fake/real is decided ONCE, the first frame the
+    // debuff is on you, and never changed afterwards. A debuff is identified by its id plus the
+    // moment it expires (now + remaining), which stays fixed for one application. That way a
+    // status moving to another status-list slot, or a timer hiccup, can't look like a new debuff.
+    private sealed class KefkaRecord
+    {
+        public uint Id;
+        public long ExpireAt;
+        public bool Fake;
+    }
+
+    private const long KefkaSameDebuffMs = 2_000; // expiry wobble allowed for "same application"
+    private readonly List<KefkaRecord> kefkaRecords = new();
+    private readonly Dictionary<int, bool> fakeByIndex = new(); // this frame: status-list index -> fake
+    private bool kefkaSeeded;
+
+    /// <summary>
+    /// Every frame. New Kefka Says debuffs get their fake/real decided right now, from the boss's
+    /// truth/lie flag; debuffs we've already decided keep their decision. Debuffs already on you
+    /// when the plugin starts are left unmarked, since we didn't see them land.
+    /// </summary>
+    private void TrackKefkaSays(Dalamud.Game.ClientState.Statuses.StatusList list, long now)
+    {
+        fakeByIndex.Clear();
+        var claimed = new HashSet<KefkaRecord>();
+        for (var i = 0; i < list.Length; i++)
+        {
+            var st = list[i];
+            if (st == null || !(NeoExdeathDebuffs.Contains(st.StatusId) || ChaosDebuffs.Contains(st.StatusId)))
+                continue;
+
+            var expire = now + (long)(st.RemainingTime * 1000);
+            KefkaRecord? rec = null;
+            var best = long.MaxValue;
+            foreach (var r in kefkaRecords)
+            {
+                if (r.Id != st.StatusId || claimed.Contains(r))
+                    continue;
+                var gap = Math.Abs(r.ExpireAt - expire);
+                if (gap <= KefkaSameDebuffMs && gap < best)
+                {
+                    best = gap;
+                    rec = r;
+                }
+            }
+
+            if (rec == null)
+            {
+                var lie = kefkaSeeded ? IsBossLyingFor(st.StatusId) : null;
+                rec = new KefkaRecord { Id = st.StatusId, ExpireAt = expire, Fake = lie == true };
+                kefkaRecords.Add(rec);
+                var flag = NeoExdeathDebuffs.Contains(st.StatusId) ? neoLatch : chaosLatch;
+                log.Info($"KefkaSays: status {st.StatusId} landed ({st.RemainingTime:0.0}s) -> " +
+                         (!kefkaSeeded ? "already on you at load, left unmarked"
+                          : lie == true ? "FAKE"
+                          : lie == false ? "real"
+                          : "no truth/lie flag seen, left unmarked") +
+                         (flag is { } f ? $" [flag lie={f.Lie}, seen {now - f.At}ms ago]" : " [no flag seen yet]"));
+            }
+
+            claimed.Add(rec);
+            fakeByIndex[i] = rec.Fake;
+        }
+
+        kefkaRecords.RemoveAll(r => !claimed.Contains(r));
+        kefkaSeeded = true;
+    }
+
+    private void ResetKefkaSays()
+    {
+        kefkaRecords.Clear();
+        fakeByIndex.Clear();
+        kefkaSeeded = false;
+    }
 
     // Slot icons we've swapped: original icon, the icon we show, and the texture resource we
     // loaded (so we notice when the game puts a different debuff in that slot).
@@ -81,14 +154,36 @@ public sealed unsafe partial class Plugin
         return null;
     }
 
-    /// <summary>Called when a debuff lands on you (or is re-applied).</summary>
-    private void NoteKefkaSaysArrival((int, uint) key)
+    // Last truth/lie flag seen on each boss, and when. BossMod and BossModReborn both latch the
+    // flag when it appears on the boss and keep it until the next one, instead of only looking
+    // at the moment the debuff lands (the flag can already be gone by then).
+    // FFLogs (4 DMU clears): Chaos's flag comes off 0.94-0.98s BEFORE Entropy lands, so a live-only
+    // check misses fake Inferno. Every cast puts a fresh flag up ~10s before its debuffs, and the next
+    // flag on the same boss appears ~5s after the last one comes off, so 5s can't reach another cast.
+    private const long KefkaLatchMs = 5_000;
+    private (bool Lie, long At)? neoLatch, chaosLatch;
+
+    /// <summary>Every frame: remember the newest truth/lie flag on Neo Exdeath / Chaos.</summary>
+    private void UpdateKefkaLatch()
     {
-        var lie = IsBossLyingFor(key.Item2);
-        if (lie == true)
-            fakes[key] = true;
-        else
-            fakes.Remove(key);
+        var now = Environment.TickCount64;
+        foreach (var obj in objects)
+        {
+            if (obj is not IBattleChara bc)
+                continue;
+            foreach (var st in bc.StatusList)
+            {
+                if (st.StatusId != KefkaLiesStatus)
+                    continue;
+                switch (st.Param)
+                {
+                    case 1121: neoLatch = (true, now); break;
+                    case 1122: neoLatch = (false, now); break;
+                    case 1119: chaosLatch = (true, now); break;
+                    case 1120: chaosLatch = (false, now); break;
+                }
+            }
+        }
     }
 
     /// <summary>true = lie, false = truth, null = not a Kefka Says debuff / no signal.</summary>
@@ -98,6 +193,11 @@ public sealed unsafe partial class Plugin
         var chaos = ChaosDebuffs.Contains(statusId);
         if (!neo && !chaos)
             return null;
+
+        // Flag still on the boss right now, or seen on it in the last 5s (needed for Entropy, see above).
+        var latch = neo ? neoLatch : chaosLatch;
+        if (latch is { } l && Environment.TickCount64 - l.At <= KefkaLatchMs)
+            return l.Lie;
 
         foreach (var obj in objects)
         {
@@ -118,13 +218,7 @@ public sealed unsafe partial class Plugin
         return null;
     }
 
-    private bool IsFake(int index, uint statusId) => fakes.TryGetValue((index, statusId), out var f) && f;
-
-    private void ForgetFakes(HashSet<(int, uint)> present)
-    {
-        foreach (var key in fakes.Keys.Where(k => !present.Contains(k)).ToList())
-            fakes.Remove(key);
-    }
+    private bool IsFake(int index) => fakeByIndex.TryGetValue(index, out var f) && f;
 
     private static AtkTextureResource* CurrentResource(AtkImageNode* img)
     {
@@ -227,7 +321,8 @@ public sealed unsafe partial class Plugin
                     log.Info($"  KefkaSays: '{obj.Name}' has status 0x808 param={st.Param}");
         }
 
-        foreach (var (key, fake) in fakes)
-            log.Info($"  KefkaSays: status {key.Item2} (slot {key.Item1}) fake={fake}");
+        var now = Environment.TickCount64;
+        foreach (var r in kefkaRecords)
+            log.Info($"  KefkaSays: status {r.Id} expires in {(r.ExpireAt - now) / 1000f:0.0}s fake={r.Fake} (decided when it landed)");
     }
 }

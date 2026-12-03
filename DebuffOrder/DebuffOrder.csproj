@@ -4,7 +4,7 @@
     <Authors>Kako5555</Authors>
     <AssemblyName>DebuffOrder</AssemblyName>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>1.3.1.0</Version>
+    <Version>1.4.0.0</Version>
     <Description>Sorts the game's enfeeblement bar by time remaining.</Description>
   </PropertyGroup>
 </Project>
