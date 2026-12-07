@@ -169,9 +169,9 @@ public sealed unsafe partial class Plugin
         var now = Environment.TickCount64;
         foreach (var obj in objects)
         {
-            if (obj is not IBattleChara bc)
+            if (obj is not IBattleChara { StatusList: { } statuses })
                 continue;
-            foreach (var st in bc.StatusList)
+            foreach (var st in statuses)
             {
                 if (st.StatusId != KefkaLiesStatus)
                     continue;
@@ -201,9 +201,9 @@ public sealed unsafe partial class Plugin
 
         foreach (var obj in objects)
         {
-            if (obj is not IBattleChara bc)
+            if (obj is not IBattleChara { StatusList: { } statuses })
                 continue;
-            foreach (var st in bc.StatusList)
+            foreach (var st in statuses)
             {
                 if (st.StatusId != KefkaLiesStatus)
                     continue;
@@ -314,9 +314,9 @@ public sealed unsafe partial class Plugin
     {
         foreach (var obj in objects)
         {
-            if (obj is not IBattleChara bc)
+            if (obj is not IBattleChara { StatusList: { } statuses })
                 continue;
-            foreach (var st in bc.StatusList)
+            foreach (var st in statuses)
                 if (st.StatusId == KefkaLiesStatus)
                     log.Info($"  KefkaSays: '{obj.Name}' has status 0x808 param={st.Param}");
         }
