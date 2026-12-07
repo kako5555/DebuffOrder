@@ -3,7 +3,7 @@
     "Author": "Kako5555",
     "Name": "Debuff Order",
     "InternalName": "DebuffOrder",
-    "AssemblyVersion": "1.4.0.1",
+    "AssemblyVersion": "1.4.0.2",
     "Description": "Reorders the game's own Status Info (Enfeeblements) bar so the debuff closest to expiring is first. No-timer debuffs that land together with a timed one (e.g. Beyond Death + Allagan Field) stay right next to it. The most recently applied debuff is drawn slightly bigger so you can spot it.\nDancing Mad P4 Kefka Says: fake debuffs can be swapped for the real ones (Water/Lightning, Inferno/Tsunami) and/or marked with a red bar.\n/debufforder opens settings.",
     "Punchline": "Sorts your enfeeblement bar by time remaining.",
     "ApplicableVersion": "any",
@@ -20,8 +20,8 @@
     "LoadPriority": 0,
     "AcceptsFeedback": true,
     "DownloadCount": 0,
-    "DownloadLinkInstall": "https://github.com/kako5555/DebuffOrder/releases/download/v1.4.0.1/latest.zip",
-    "DownloadLinkUpdate": "https://github.com/kako5555/DebuffOrder/releases/download/v1.4.0.1/latest.zip",
-    "DownloadLinkTesting": "https://github.com/kako5555/DebuffOrder/releases/download/v1.4.0.1/latest.zip"
+    "DownloadLinkInstall": "https://github.com/kako5555/DebuffOrder/releases/download/v1.4.0.2/latest.zip",
+    "DownloadLinkUpdate": "https://github.com/kako5555/DebuffOrder/releases/download/v1.4.0.2/latest.zip",
+    "DownloadLinkTesting": "https://github.com/kako5555/DebuffOrder/releases/download/v1.4.0.2/latest.zip"
   }
 ]

@@ -547,7 +547,7 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
         var now = Environment.TickCount64;
         UpdateKefkaLatch();
         var list = player.StatusList;
-        if (list == null)
+        if (list == null || list.Address == 0)
             return;
         TrackKefkaSays(list, now);
         var present = new HashSet<(int, uint)>();
@@ -610,7 +610,7 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
 
         var infos = new List<StatusInfo>();
         var list = player.StatusList;
-        if (list == null)
+        if (list == null || list.Address == 0)
             return;
         for (var i = 0; i < list.Length; i++)
         {
@@ -812,7 +812,7 @@ public sealed unsafe partial class Plugin : IDalamudPlugin
         DumpKefkaSays();
 
         var player = objects.LocalPlayer;
-        if (player?.StatusList != null)
+        if (player?.StatusList is { Address: not 0 })
             foreach (var st in player.StatusList)
                 if (st.StatusId != 0 && st.GameData.IsValid)
                     log.Info($"  status {st.StatusId} '{st.GameData.Value.Name.ExtractText()}' icon={st.GameData.Value.Icon} cat={st.GameData.Value.StatusCategory} maxStacks={st.GameData.Value.MaxStacks} param={st.Param} t={st.RemainingTime:0.0}");

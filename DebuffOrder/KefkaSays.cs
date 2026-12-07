@@ -169,7 +169,7 @@ public sealed unsafe partial class Plugin
         var now = Environment.TickCount64;
         foreach (var obj in objects)
         {
-            if (obj is not IBattleChara { StatusList: { } statuses })
+            if (obj is not IBattleChara { StatusList: { Address: not 0 } statuses })
                 continue;
             foreach (var st in statuses)
             {
@@ -201,7 +201,7 @@ public sealed unsafe partial class Plugin
 
         foreach (var obj in objects)
         {
-            if (obj is not IBattleChara { StatusList: { } statuses })
+            if (obj is not IBattleChara { StatusList: { Address: not 0 } statuses })
                 continue;
             foreach (var st in statuses)
             {
@@ -314,7 +314,7 @@ public sealed unsafe partial class Plugin
     {
         foreach (var obj in objects)
         {
-            if (obj is not IBattleChara { StatusList: { } statuses })
+            if (obj is not IBattleChara { StatusList: { Address: not 0 } statuses })
                 continue;
             foreach (var st in statuses)
                 if (st.StatusId == KefkaLiesStatus)
